@@ -1415,8 +1415,8 @@ function preloadNextMCQ() {
 function renderPaper(row, opt) {
   /* 卡片缩略预览只有 360px 宽：用 fig/t/ 小图，省一半以上流量 */
   const figDir = (opt && opt.thumb) ? 'fig/t/' : 'fig/';
-  /* 导出 PDF 时必须急加载：打印前要等所有图 decode 完 */
-  const figLazy = (opt && opt.eager) ? '' : ' loading="lazy"';
+  /* 页面预览懒加载 + 异步解码；导出 PDF 时两个都要去掉：打印前必须全部加载并解码完成 */
+  const figLazy = (opt && opt.eager) ? '' : ' loading="lazy" decoding="async"';
   let items = null;
   try { items = JSON.parse(row.layout || '[]'); } catch (e) { items = null; }
   if (!items || !items.length) return simpleMarkup(row.stem);
@@ -1560,7 +1560,7 @@ function renderPaper(row, opt) {
     } else if (it.k === 'f') {
       const wpx = it.w ? (it.w * 1.25) : 0;
       out.push('<div class="q-fig" style="margin-top:' + gapPx(it.g, 18).toFixed(1) + 'px">'
-        + '<img src="' + figDir + it.src + '" alt="figure"' + figLazy + ' decoding="async"'
+        + '<img src="' + figDir + it.src + '" alt="figure"' + figLazy
         + imgDimAttr(it.src)
         + (wpx ? ' style="width:' + wpx.toFixed(0) + 'px"' : '') + '></div>');
     } else if (it.k === 't') {
@@ -2819,13 +2819,39 @@ function exportPracticePDF(name, opt) {
   if (_exportFrame) { _exportFrame.remove(); _exportFrame = null; }
   const fr = document.createElement('iframe');
   fr.setAttribute('aria-hidden', 'true');
-  // 放在视口外但保持正常渲染，打印不影响主页面
-  fr.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;height:1123px;border:0;';
+  // 留在视口内但完全透明：部分浏览器会推迟「屏幕外」iframe 里的图片加载，导致打印缺图
+  fr.style.cssText = 'position:fixed;left:0;top:0;width:794px;height:1123px;border:0;opacity:0;pointer-events:none;z-index:-1;';
   document.body.appendChild(fr);
   _exportFrame = fr;
 
   const doc = fr.contentWindow.document;
   doc.open(); doc.write(html); doc.close();
+
+  /* 等文档里所有图片真正加载 + 解码完成（不再用短超时赌它加载完） */
+  const waitImages = (d) => {
+    const urls = [...new Set([...d.images].map(im => im.src).filter(Boolean))];
+    // 主窗口显式预加载一遍，保证每张图都有请求发出
+    const preload = urls.map(u => new Promise(res => {
+      const p = new Image();
+      p.onload = p.onerror = () => res();
+      p.src = u;
+    }));
+    // 轮询 iframe 内图片，complete 才算结束；给足 30 秒，避免题量多/网慢时被提前打印
+    const t0 = performance.now();
+    const poll = new Promise(res => {
+      const tick = () => {
+        const list = [...d.images];
+        if (!list.length || list.every(im => im.complete) || performance.now() - t0 > 30000) return res();
+        setTimeout(tick, 100);
+      };
+      tick();
+    });
+    return Promise.all([Promise.all(preload), poll])
+      .then(() => Promise.all([...d.images].map(im => (im.decode
+        ? im.decode().catch(() => {})
+        : Promise.resolve()))))
+      .then(() => new Promise(res => setTimeout(res, 150)));
+  };
 
   const fire = () => {
     try {
@@ -2838,20 +2864,12 @@ function exportPracticePDF(name, opt) {
       const w = window.open('', '_blank');
       if (!w) { showToast('Print window blocked — allow pop-ups and retry'); return; }
       w.document.open(); w.document.write(html); w.document.close();
-      setTimeout(() => { try { w.focus(); w.print(); } catch (e) {} }, 600);
+      waitImages(w.document).then(() => { try { w.focus(); w.print(); } catch (e) {} });
     }
   };
 
-  const imgs = [...doc.images];
-  const waitAll = imgs.map(im => (im.decode
-    ? im.decode().catch(() => {})
-    : new Promise(res => { im.complete ? res() : (im.onload = im.onerror = res); })));
-  Promise.race([
-    Promise.all(waitAll),
-    new Promise(res => setTimeout(res, 6000))
-  ]).then(() => setTimeout(fire, 120));
-
-  showToast('Generating PDF… choose "Save as PDF" in the print dialog');
+  showToast('Preparing PDF…');
+  waitImages(doc).then(fire);
 }
 
 
