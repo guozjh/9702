@@ -236,6 +236,14 @@ window.SB_CONFIG = {
     position: relative; height: 138px; border-radius: 6px; overflow: hidden;
     border: 1px solid #eef1f5; background: #fff; cursor: zoom-in;
   }
+  /* 图片未就绪时的骨架微光，避免大片突兀的空白 */
+  .qCard .prev.loading {
+    background: linear-gradient(100deg, #f4f6fa 30%, #e8edf5 50%, #f4f6fa 70%);
+    background-size: 300% 100%; animation: cardShimmer 1.2s linear infinite;
+  }
+  .qCard .prev.loading::after { opacity: 0; }
+  @keyframes cardShimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+  @media (prefers-reduced-motion: reduce) { .qCard .prev.loading { animation: none; } }
   .qCard .prev::after {
     content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 26px;
     background: linear-gradient(to bottom, rgba(255,255,255,0), #fff 78%); pointer-events: none;
@@ -243,7 +251,9 @@ window.SB_CONFIG = {
   /* 预览图按卡片宽度铺满、顶部对齐，超出的下半部分裁掉（不做等比缩到框内，避免文字过小） */
   .qCard .prev img {
     display: block; width: 100%; height: auto; background: #fff;
+    opacity: 0; transition: opacity .14s ease-out;
   }
+  .qCard .prev img.loaded { opacity: 1; }
   /* 简答题：按标注台的试卷版式渲染，再用 zoom 缩到卡片宽度 */
   .qCard .prev .sqIn { width: 360px; padding: 6px 10px 0; }
   .qCard .prev .ph { padding: 10px; font-size: 11.5px; color: #a8b2c1; text-align: center; }
@@ -2215,11 +2225,87 @@ function syncPreviewZoom() {
     if (inner) inner.style.zoom = previewZoom(box);
   });
 }
-let sqScrollT = 0;
+/* 选择题卡片图片加载：
+   1) 视野内（上下各留 500px 余量）的图片立即开始加载；
+   2) 其余卡片在首屏之后用低并发（4 路）后台预取，拖滚动条跳到任何位置都能立刻出图；
+   3) 相比原生 loading="lazy"：快速滚动时不会拖到停止后才请求，也不受 300 张卡片排队影响。 */
+let cardImgGen = 0;
+let cardImgIO = null;
+let cardPrefetchTimer = 0;
+let cardPrefetchEls = [];
+let cardActive = 0;
+const CARD_IMG_CONC = 4;
+
+function loadCardImg(im, onDone) {
+  const src = im.dataset.src;
+  if (!src) { if (onDone) onDone(); return; }
+  delete im.dataset.src;
+  im.onload = () => {
+    im.classList.add('loaded');
+    const pv = im.closest('.prev');
+    if (pv) pv.classList.remove('loading');
+    if (onDone) onDone();
+  };
+  im.onerror = () => {
+    im.style.display = 'none';
+    const pv = im.closest('.prev');
+    if (pv) pv.classList.remove('loading');
+    if (onDone) onDone();
+  };
+  if (im.dataset.srcset) { im.srcset = im.dataset.srcset; delete im.dataset.srcset; }
+  im.src = src;
+}
+
+function pumpCardImgs(gen) {
+  if (gen !== cardImgGen) return;
+  const arr = cardPrefetchEls;
+  while (cardActive < CARD_IMG_CONC) {
+    let im = null;
+    while (arr.length) {
+      const c = arr.shift();
+      if (c.isConnected && c.dataset.src) { im = c; break; }
+    }
+    if (!im) break;
+    cardActive++;
+    im.fetchPriority = 'low';
+    loadCardImg(im, () => { cardActive--; pumpCardImgs(gen); });
+  }
+}
+
+function initCardImgs(items, root) {
+  const gen = ++cardImgGen;
+  clearTimeout(cardPrefetchTimer);
+  if (cardImgIO) { cardImgIO.disconnect(); cardImgIO = null; }
+  cardActive = 0;
+  cardPrefetchEls = [];
+  if (!items.length) return;
+  items.forEach(it => { it.prev.classList.add('loading'); cardPrefetchEls.push(it.im); });
+  if (!('IntersectionObserver' in window)) {
+    items.forEach(it => loadCardImg(it.im));
+    return;
+  }
+  cardImgIO = new IntersectionObserver(entries => {
+    entries.forEach(en => {
+      if (!en.isIntersecting) return;
+      const im = en.target;
+      cardImgIO.unobserve(im);
+      if (!im.dataset.src) return;
+      im.fetchPriority = 'high';
+      loadCardImg(im);
+    });
+  }, { root, rootMargin: '500px 0px', threshold: 0 });
+  items.forEach(it => cardImgIO.observe(it.im));
+  /* 省流量模式 / 慢速 2G 下不做后台预取，只按可见加载 */
+  const conn = navigator.connection;
+  if (conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ''))) return;
+  cardPrefetchTimer = setTimeout(() => pumpCardImgs(gen), 200);
+}
+
+let sqScrollRaf = 0;
 document.getElementById('questionList').addEventListener('scroll', () => {
-  clearTimeout(sqScrollT);
-  sqScrollT = setTimeout(fillNearbySQ, 60);
-});
+  if (sqScrollRaf) return;
+  sqScrollRaf = requestAnimationFrame(() => { sqScrollRaf = 0; fillNearbySQ(); });
+}, { passive: true });
 
 function renderQuestionList() {
   const box = document.getElementById('questionList');
@@ -2232,6 +2318,10 @@ function renderQuestionList() {
   const MAXR = 300;
   const list = currentFiltered.slice(0, MAXR);
   const sqBoxes = [];
+  const lazyImgs = [];
+  /* 卡片实际宽度：桌面 = (视口 - 左右侧栏 600 - 列表内边距/间距 44) / 2，窄屏单列铺满。
+     之前的 500px 明显偏大，导致高分屏误选 1050w 大图（体积翻倍） */
+  const CARD_SIZES = '(max-width: 860px) calc(100vw - 56px), calc((100vw - 644px) / 2)';
 
   list.forEach(q => {
     const sq = isSQ(q);
@@ -2252,7 +2342,7 @@ function renderQuestionList() {
       </div>
       <div class="prev" data-id="${esc(q.id)}">${
         sq ? '<div class="ph">SQ · typesetting…</div>'
-           : `<img loading="lazy" decoding="async" src="img/t/${esc(q.image)}" srcset="img/t/${esc(q.image)} 560w, img/c/${esc(q.image)} 1050w" sizes="(max-width: 860px) calc(100vw - 56px), (max-width: 1500px) 500px, 660px" alt=""${imgDimAttr(q.image)} onerror="this.style.display='none'">`
+           : `<img class="cardImg" data-src="img/t/${esc(q.image)}" data-srcset="img/t/${esc(q.image)} 560w, img/c/${esc(q.image)} 1050w" sizes="${CARD_SIZES}" alt=""${imgDimAttr(q.image)}>`
       }</div>
       <div class="tags">${cardTagsHTML(q)}</div>`;
 
@@ -2264,6 +2354,7 @@ function renderQuestionList() {
       previewQuestion(q);
     };
     if (sq) sqBoxes.push({ box: card.querySelector('.prev'), q });
+    else lazyImgs.push({ im: card.querySelector('.prev img'), prev: card.querySelector('.prev') });
     box.appendChild(card);
   });
 
@@ -2273,6 +2364,8 @@ function renderQuestionList() {
     more.textContent = `Showing first ${MAXR} of ${currentFiltered.length} — narrow the filters.`;
     box.appendChild(more);
   }
+
+  initCardImgs(lazyImgs, box);
 
   /* 简答题卡片：先排可见的，剩下的滚到附近再排（一次生成上百份试卷 DOM 太慢） */
   if (!sqBoxes.length) return;
